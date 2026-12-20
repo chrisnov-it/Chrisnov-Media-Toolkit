@@ -184,8 +184,9 @@ def main() -> None:
 
     # The default size must fit the Downloader's batch feedback: at the old
     # 900x620 the progress bar + status line sat 65 px below the fold, so
-    # the batch's only progress readout required scrolling to see.
-    check(w.height() >= 700,
+    # the batch's only progress readout required scrolling to see. The
+    # default is now 960x760 (a filename-template row was added since).
+    check(w.height() >= 750,
           f"default window height {w.height()} must fit progress bar + status")
 
     dl = getattr(w, "download_tab", None) or w
@@ -755,6 +756,10 @@ def main() -> None:
 
     # --- A finished batch marks the window title (P2) ------------------------
     # There was no completion signal anywhere: no tray, no flash, no title.
+    # The real signal order is started → progress → finished (title follows
+    # the most recently started batch, and only stamps "Done" when nothing
+    # else is still running).
+    dl.batch_started.emit()
     dl.batch_finished.emit(3, 5)
     check("✓ Done (3/5)" in w.windowTitle(),
           f"a finished batch should mark the title, got {w.windowTitle()!r}")

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Signal
 from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadCancelled, remove_terminal_sequences
+from yt_dlp.utils import DownloadCancelled, make_archive_id, remove_terminal_sequences
 
 from .base_worker import CancellableWorker
 from .constants import AUDIO_CONTAINERS, VIDEO_CONTAINERS
@@ -114,13 +114,17 @@ class DownloadWorker(CancellableWorker):
     status = Signal(str)          # status message
     finished_ok = Signal(str)     # final saved path (or "playlist:N:title")
     failed = Signal(str)          # error message
+    entry_changed = Signal(str)   # current-entry label, e.g. "[3/150]"
 
     def __init__(self, url: str, height: int | None, container: str, bitrate: int,
                  outdir: str, audio_only: bool = False, idx_label: str = "",
                  clean_tags: list[str] | None = None, playlist: bool = False,
                  archive_path: str | None = None, embed_metadata: bool = False,
                  embed_thumbnail: bool = False, cookie_path: str | None = None,
-                 cookies_from_browser: bool = False):
+                 cookies_from_browser: bool = False,
+                 playlist_items: str | None = None,
+                 filename_template: str | None = None,
+                 subtitles: bool = False):
         super().__init__()
         self.url = url
         self.height = height
@@ -136,7 +140,28 @@ class DownloadWorker(CancellableWorker):
         self.embed_thumbnail = embed_thumbnail
         self.cookie_path = cookie_path
         self.cookies_from_browser = cookies_from_browser
+        self.playlist_items = playlist_items
+        self.filename_template = filename_template
+        self.subtitles = subtitles
         self._logger: _PlaylistLogger | None = None
+        self._last_entry_label: str | None = None
+
+    def _entry_label(self, info: dict | None) -> str:
+        """Return the label for the entry *info* describes, e.g. "[3/150]".
+
+        Batch label is the item index within the queue (always "[1/1]" when
+        the batch is a single playlist URL); playlist entries carry their own
+        1-based position and total via ``playlist_index``/``playlist_count``,
+        so a playlist shows "3/150" per entry instead of a useless "1/1".
+        Falls back to the batch label when the info lacks playlist indexes
+        (single videos, unknown counts).
+        """
+        if isinstance(info, dict):
+            pidx = info.get("playlist_index")
+            pcnt = info.get("playlist_count")
+            if isinstance(pidx, int) and isinstance(pcnt, int) and pcnt > 0:
+                return f"[{pidx}/{pcnt}]"
+        return self.idx_label
 
     def run(self) -> None:
         try:
@@ -155,7 +180,15 @@ class DownloadWorker(CancellableWorker):
                 if info is None:
                     # Playlist runs use ignoreerrors, so a failed fetch is
                     # reported through the logger rather than raised.
-                    self.failed.emit(self._first_error() or "Could not fetch video info")
+                    if self._is_archived(ydl, self.url):
+                        # The archive short-circuit makes extract_info() return
+                        # None without error: yt-dlp silently skips a video
+                        # already recorded in the skip-duplicates archive.
+                        self.failed.emit(self._archived_message())
+                    else:
+                        self.failed.emit(
+                            self._first_error() or "Could not fetch video info"
+                        )
                     return
                 saved = ydl.prepare_filename(info)
                 if self.audio_only:
@@ -176,17 +209,21 @@ class DownloadWorker(CancellableWorker):
     def _hook(self, d: dict) -> None:
         if self._cancelled:
             raise _CancelledError()
+        label = self._entry_label(d.get("info_dict"))
+        if label != self._last_entry_label:
+            self._last_entry_label = label
+            self.entry_changed.emit(label)
         if d["status"] == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             if total:
                 pct = int(d["downloaded_bytes"] / total * 100)
                 self.progress.emit(pct)
                 self.status.emit(
-                    f"{self.idx_label} Downloading... {pct}% @ {(d.get('speed') or 0)/1e6:.1f} MB/s"
+                    f"{label} Downloading... {pct}% @ {(d.get('speed') or 0)/1e6:.1f} MB/s"
                 )
         elif d["status"] == "finished":
             self.progress.emit(100)
-            self.status.emit(f"{self.idx_label} Merging/post-processing...")
+            self.status.emit(f"{label} Merging/post-processing...")
 
     def _build_opts(self) -> dict:
         opts = build_format_opts(
@@ -199,6 +236,9 @@ class DownloadWorker(CancellableWorker):
             outdir=self.outdir,
             archive_path=self.archive_path,
             playlist=self.playlist,
+            playlist_items=self.playlist_items,
+            filename_template=self.filename_template,
+            subtitles=self.subtitles,
         )
         opts["progress_hooks"] = [self._hook]
         opts.update(build_cookie_opts(self.cookie_path,
@@ -342,6 +382,50 @@ class DownloadWorker(CancellableWorker):
             return None
         return self._logger.errors[0].removeprefix("ERROR: ")
 
+    def _is_archived(self, ydl: YoutubeDL, url: str) -> bool:
+        """Return True when *url* resolves to a video already recorded in the
+        skip-duplicates archive.
+
+        yt-dlp's extract_info() short-circuits on the archive check and
+        returns None *without* downloading (or raising), so this is the
+        only way to tell an archive skip apart from a real fetch failure.
+        The match mirrors yt-dlp's own logic: find the extractor that
+        suits the URL, derive its temp ID, and look the resulting archive
+        ID up in the file.
+        """
+        if not self.archive_path:
+            return False
+        path = Path(self.archive_path)
+        if not path.exists():
+            return False
+        try:
+            archived = {
+                line.strip()
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            }
+        except OSError:
+            return False
+        try:
+            for ie_key, ie in getattr(ydl, "_ies", {}).items():
+                if ie.suitable(url):
+                    temp_id = ie.get_temp_id(url)
+                    if temp_id is None:
+                        return False
+                    return make_archive_id(ie_key, temp_id) in archived
+        except Exception:  # noqa: BLE001 — best-effort detection only
+            pass
+        return False
+
+    def _archived_message(self) -> str:
+        """User-facing explanation for an archive-skipped video."""
+        return (
+            "This video has already been downloaded before and is in the "
+            "skip-duplicates archive, so it was skipped. To download it "
+            "again, uncheck 'Skip duplicates' or remove the corresponding "
+            f"line from {self.archive_path}."
+        )
+
     def _saved_path_for_entry(self, entry: dict | None, ydl: YoutubeDL) -> str | None:
         if not isinstance(entry, dict):
             return None
@@ -399,6 +483,14 @@ class PlaylistInspectWorker(CancellableWorker):
     progress = Signal(str)
     done     = Signal(object)   # list[tuple[str, int, str, str]]
     error    = Signal(str, str)
+    #: Entries for subset selection: dict[url, list[(playlist_index, title)]]
+    #: with 1-based indexes, capped at _MAX_ENTRIES_PER_PLAYLIST per URL.
+    entries_available = Signal(object)
+
+    #: How many playlist entries to load for the subset-selection dialog:
+    #: enough to pick individual videos without shipping thousands of rows to
+    #: the GUI.
+    _MAX_ENTRIES_PER_PLAYLIST = 1000
 
     def __init__(self, playlist_urls: list[str], audio_only: bool,
                  threshold: int, cookie_path: str | None = None,
@@ -421,6 +513,7 @@ class PlaylistInspectWorker(CancellableWorker):
 
         total = len(self.playlist_urls)
         big: list[tuple[str, int, str, str]] = []
+        entries_by_url: dict[str, list[tuple[int, str]]] = {}
         for i, p_url in enumerate(self.playlist_urls, 1):
             if self._cancelled:
                 return
@@ -441,8 +534,20 @@ class PlaylistInspectWorker(CancellableWorker):
                 est_mb  = n * per_mb
                 est_str = f"{est_mb / 1000:.1f} GB" if est_mb > 500 else f"{est_mb} MB"
                 big.append((p_url, n, est_str, (info or {}).get("title", "?")))
-        if not self._cancelled:
-            self.done.emit(big)
+            # Collect a bounded list of entries for subset selection.
+            sub: list[tuple[int, str]] = []
+            for idx, entry in enumerate(entries, start=1):
+                if idx > self._MAX_ENTRIES_PER_PLAYLIST:
+                    break
+                if isinstance(entry, dict):
+                    title = str(entry.get("title") or entry.get("id") or "?")
+                    sub.append((idx, title))
+            if sub:
+                entries_by_url[p_url] = sub
+        if self._cancelled:
+            return
+        self.entries_available.emit(entries_by_url)
+        self.done.emit(big)
 
 
 class FileSizeWorker(CancellableWorker):

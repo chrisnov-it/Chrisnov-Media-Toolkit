@@ -128,12 +128,25 @@ def build_format_opts(
     outdir: str,
     archive_path: str | None,
     playlist: bool,
+    playlist_items: str | None = None,
+    filename_template: str | None = None,
+    subtitles: bool = False,
 ) -> dict:
     """Construct the base yt-dlp opts dict for a download.
 
     Handles the audio-only vs video branch logic that was previously inlined
     in DownloadWorker._build_opts(), including format selection, outtmpl,
     postprocessors, download_archive, and noplaylist.
+
+    Optional new knobs:
+
+    - *playlist_items* — pass through to yt-dlp's ``playlist_items`` (e.g.
+      ``"1,3,5-10"``) to download only chosen entries of a playlist.
+    - *filename_template* — a custom output filename pattern (no directory);
+      the default is ``%(title)s [%(height)sp].%(ext)s`` for video and
+      ``%(title)s.%(ext)s`` for audio. Must contain ``%(ext)s``.
+    - *subtitles* — download subtitles (auto-generated included, English plus
+      any available) alongside the media file.
     """
     opts: dict = {
         "noplaylist": not playlist,
@@ -143,6 +156,14 @@ def build_format_opts(
     opts.update(JS_RUNTIME_OPTS)
     if archive_path:
         opts["download_archive"] = archive_path
+    if playlist_items:
+        opts["playlist_items"] = playlist_items
+    if subtitles:
+        opts.update({
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+            "subtitleslangs": ["en", "*"],
+        })
 
     extra_pps = _extra_postprocessors(embed_metadata, embed_thumbnail, audio_only, container)
 
@@ -152,12 +173,13 @@ def build_format_opts(
 
     if audio_only:
         codec = _CODEC_BY_CONTAINER.get(container, "mp3")
+        default_tmpl = "%(title)s.%(ext)s"
         opts.update({
             "format": "ba/b",
             # Use %(ext)s — FFmpegExtractAudio rewrites the extension after
             # conversion, so hardcoding it here causes a double extension
             # (e.g. "title.m4a.m4a").
-            "outtmpl": str(Path(outdir) / "%(title)s.%(ext)s"),
+            "outtmpl": str(Path(outdir) / (filename_template or default_tmpl)),
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": codec,
@@ -171,10 +193,11 @@ def build_format_opts(
         fmt = f"bv*[height<={height}]+ba/b[height<={height}]/b"
     else:
         fmt = "bv*+ba/b"
+    default_tmpl = "%(title)s [%(height)sp].%(ext)s"
     opts.update({
         "format": fmt,
         "merge_output_format": container,
-        "outtmpl": str(Path(outdir) / "%(title)s [%(height)sp].%(ext)s"),
+        "outtmpl": str(Path(outdir) / (filename_template or default_tmpl)),
     })
     if extra_pps:
         opts["postprocessors"] = extra_pps

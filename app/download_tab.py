@@ -24,9 +24,11 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QGridLayout,
     QHBoxLayout,
@@ -34,6 +36,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -44,6 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .archives import ARCHIVE_FILES, archive_path, read_archive, remove_entries
 from .cleaner import (
     DEFAULT_CLEAN_TAGS,
     discover_new_files,
@@ -107,6 +111,16 @@ class BatchState:
     embed_metadata: bool
     embed_thumbnail: bool
     archive_path: str | None
+    subtitle: bool = False
+    filename_template: str | None = None
+    #: yt-dlp playlist_items selector (e.g. "1,3,5-10") when the user picked
+    #: a subset of a playlist; None = whole playlist.
+    playlist_items: str | None = None
+    #: Per-URL overrides, keyed by the exact queued URL string. Each value
+    #: is a dict of the same keys as this dataclass (audio_only, height,
+    #: container, bitrate, embed_metadata, embed_thumbnail); only keys the
+    #: user actually overrode are present.
+    overrides: dict[str, dict] = field(default_factory=dict)
     idx: int = 0
     done: int = 0
     start_ts: float = field(default_factory=time.time)
@@ -114,6 +128,310 @@ class BatchState:
 
     def __post_init__(self) -> None:
         self.total = len(self.urls)
+
+    def settings_for(self, url: str) -> "BatchState":
+        """Return a copy of this batch with *url*'s per-item overrides applied.
+
+        A shallow copy is enough: the mutable containers (urls, clean_tags,
+        overrides) are not written to — the worker reads scalar settings.
+        """
+        override = self.overrides.get(url) or {}
+        merged = type(self)(
+            urls=self.urls,
+            outdir=override.get("outdir", self.outdir),
+            audio_only=override.get("audio_only", self.audio_only),
+            height=override.get("height", self.height),
+            container=override.get("container", self.container),
+            bitrate=override.get("bitrate", self.bitrate),
+            clean_tags=self.clean_tags,
+            embed_metadata=override.get("embed_metadata", self.embed_metadata),
+            embed_thumbnail=override.get("embed_thumbnail", self.embed_thumbnail),
+            archive_path=self.archive_path,
+            subtitle=self.subtitle,
+            filename_template=self.filename_template,
+            playlist_items=override.get("playlist_items", self.playlist_items),
+            overrides=self.overrides,
+            idx=self.idx,
+            done=self.done,
+            start_ts=self.start_ts,
+        )
+        merged.total = self.total
+        return merged
+
+
+class ArchiveManagerDialog(QDialog):
+    """Show and edit the skip-duplicates archives.
+
+    The archives record which videos were already downloaded ("youtube
+    <id>" lines). Removing an entry lets that video download again — the
+    same result as unchecking Skip duplicates, but per-video and without
+    touching the setting.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Skip-duplicates archives")
+        self.setFixedWidth(520)
+        self.setMinimumHeight(360)
+        self._archives: dict[str, list[str]] = {m: [] for m in ARCHIVE_FILES}
+        self._build_ui()
+        self._reload()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        hint = QLabel(
+            "These videos are recorded as already downloaded and are skipped "
+            "by “Skip duplicates”. Remove an entry to allow downloading it "
+            "again."
+        )
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self._list = QListWidget()
+        self._list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        self._list.itemSelectionChanged.connect(self._sync_remove_button)
+        root.addWidget(self._list, 1)
+
+        row = QHBoxLayout()
+        self._remove_btn = QPushButton("Remove selected")
+        self._remove_btn.setEnabled(False)
+        self._remove_btn.clicked.connect(self._remove_selected)
+        row.addWidget(self._remove_btn)
+        row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        root.addLayout(row)
+
+    def _reload(self) -> None:
+        self._list.clear()
+        for mode in ARCHIVE_FILES:
+            self._archives[mode] = read_archive(archive_path(mode))
+        for mode, entries in self._archives.items():
+            for entry in entries:
+                item = QListWidgetItem(f"[{mode}] {entry}")
+                item.setData(Qt.ItemDataRole.UserRole, (mode, entry))
+                self._list.addItem(item)
+        self._sync_remove_button()
+
+    def _sync_remove_button(self) -> None:
+        self._remove_btn.setEnabled(bool(self._list.selectedItems()))
+
+    def _remove_selected(self) -> None:
+        to_remove: dict[str, set[str]] = {m: set() for m in ARCHIVE_FILES}
+        for item in self._list.selectedItems():
+            data = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, tuple) and len(data) == 2:
+                mode, entry = data
+                to_remove[mode].add(entry)
+        removed = 0
+        for mode, entries in to_remove.items():
+            if entries:
+                removed += remove_entries(archive_path(mode), entries)
+        if removed:
+            self._reload()
+
+
+class DownloadOverrideDialog(QDialog):
+    """Per-URL download settings override (right-click a queue row).
+
+    Lets one queued URL use different settings than the batch defaults
+    (audio-only, resolution, container, bitrate). Leaving a control at its
+    "default" value means "use the batch setting" for that field.
+    """
+
+    def __init__(self, parent: QWidget | None,
+                 current: dict) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Download settings — this URL")
+        self.setFixedWidth(360)
+        form = QVBoxLayout(self)
+        form.setContentsMargins(12, 12, 12, 12)
+
+        self.audio_only_chk = QCheckBox("Audio only")
+        self.audio_only_chk.setChecked(bool(current.get("audio_only", False)))
+        form.addWidget(self.audio_only_chk)
+
+        grid = QGridLayout()
+        grid.addWidget(QLabel("Resolution:"), 0, 0)
+        self.res_combo = QComboBox()
+        self.res_combo.addItem("Default (batch)")
+        for label, _ in RES_PRESETS:
+            self.res_combo.addItem(label)
+        height = current.get("height")
+        if height in (None,):
+            # "Default" stays selected; 1080/720/... pick the preset.
+            pass
+        else:
+            for i, (_label, h) in enumerate(RES_PRESETS, start=1):
+                if h == height:
+                    self.res_combo.setCurrentIndex(i)
+                    break
+        grid.addWidget(self.res_combo, 0, 1)
+
+        grid.addWidget(QLabel("Format:"), 1, 0)
+        self.container_combo = QComboBox()
+        self.container_combo.addItem("Default (batch)")
+        self.container_combo.addItems(AUDIO_CONTAINERS)
+        self.container_combo.addItems(VIDEO_CONTAINERS)
+        container = current.get("container")
+        if container:
+            idx = self.container_combo.findText(container)
+            if idx >= 0:
+                self.container_combo.setCurrentIndex(idx)
+        grid.addWidget(self.container_combo, 1, 1)
+
+        grid.addWidget(QLabel("kbps:"), 2, 0)
+        self.bitrate_combo = QComboBox()
+        self.bitrate_combo.addItem("Default (batch)")
+        self.bitrate_combo.addItems(AUDIO_BITRATES)
+        bitrate = current.get("bitrate")
+        if bitrate:
+            idx = self.bitrate_combo.findText(str(bitrate))
+            if idx >= 0:
+                self.bitrate_combo.setCurrentIndex(idx)
+        grid.addWidget(self.bitrate_combo, 2, 1)
+        form.addLayout(grid)
+
+        btns = QHBoxLayout()
+        reset_btn = QPushButton("Reset to batch")
+        reset_btn.clicked.connect(self._reset)
+        btns.addWidget(reset_btn)
+        btns.addStretch()
+        ok_btn = QPushButton("OK")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(ok_btn)
+        btns.addWidget(cancel_btn)
+        form.addLayout(btns)
+
+    def _reset(self) -> None:
+        self.audio_only_chk.setChecked(False)
+        self.res_combo.setCurrentIndex(0)
+        self.container_combo.setCurrentIndex(0)
+        self.bitrate_combo.setCurrentIndex(0)
+
+    def overrides(self) -> dict:
+        """Return only the fields the user explicitly overrode."""
+        out: dict = {}
+        if self.audio_only_chk.isChecked():
+            out["audio_only"] = True
+        if self.res_combo.currentIndex() > 0:
+            out["height"] = RES_PRESETS[self.res_combo.currentIndex() - 1][1]
+        if self.container_combo.currentIndex() > 0:
+            out["container"] = self.container_combo.currentText()
+        if self.bitrate_combo.currentIndex() > 0:
+            out["bitrate"] = int(self.bitrate_combo.currentText())
+        return out
+
+
+def _compress_indexes(indexes: set[int]) -> str:
+    """Compress a set of 1-based indexes into a yt-dlp playlist_items
+    selector: {1,2,3,5,8,9} -> "1-3,5,8-9"."""
+    if not indexes:
+        return ""
+    parts: list[str] = []
+    for idx in sorted(indexes):
+        if parts and idx == parts[-1][1] + 1:
+            parts[-1] = (parts[-1][0], idx)
+        else:
+            parts.append((idx, idx))
+    return ",".join(
+        f"{a}" if a == b else f"{a}-{b}" for a, b in parts
+    )
+
+
+class PlaylistSubsetDialog(QDialog):
+    """Let the user pick which entries of a playlist to download.
+
+    *entries_by_url* is ``{url: [(playlist_index, title), ...]}`` from
+    ``PlaylistInspectWorker.entries_available``. All entries start checked;
+    the dialog returns ``{url: selector_str}`` for playlists where the user
+    unselected something (None means "download the whole playlist").
+    """
+
+    def __init__(self, parent: QWidget | None,
+                 entries_by_url: dict[str, list[tuple[int, str]]]) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Choose playlist items")
+        self.resize(560, 480)
+        self._selection: dict[str, set[int]] = {
+            url: {idx for idx, _ in entries} for url, entries in entries_by_url.items()
+        }
+        root = QVBoxLayout(self)
+        hint = QLabel(
+            "Uncheck any entries you don't want to download. "
+            "Kept unchecked, only the checked videos will be fetched."
+        )
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+
+        self._list = QListWidget()
+        self._list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        for url, entries in entries_by_url.items():
+            header = QListWidgetItem(f"◉ {url}  ({len(entries)} entries)")
+            header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            self._list.addItem(header)
+            for idx, title in entries:
+                item = QListWidgetItem(f"{idx:>4}.  {title}")
+                item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable
+                )
+                item.setCheckState(Qt.CheckState.Checked)
+                item.setData(Qt.ItemDataRole.UserRole, (url, idx))
+                self._list.addItem(item)
+        root.addWidget(self._list, 1)
+
+        btns = QHBoxLayout()
+        all_btn = QPushButton("All")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn = QPushButton("None")
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        btns.addWidget(all_btn)
+        btns.addWidget(none_btn)
+        btns.addStretch()
+        ok_btn = QPushButton("OK")
+        ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(ok_btn)
+        btns.addWidget(cancel_btn)
+        root.addLayout(btns)
+        self._list.itemChanged.connect(self._on_item_changed)
+
+    def _set_all(self, checked: bool) -> None:
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
+                item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+
+    def _on_item_changed(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        url, idx = data
+        if item.checkState() == Qt.CheckState.Checked:
+            self._selection.setdefault(url, set()).add(idx)
+        else:
+            self._selection.get(url, set()).discard(idx)
+
+    def selectors(self) -> dict[str, str]:
+        """Return {url: selector} for playlists the user trimmed; URLs whose
+        entries are all kept (or that have no entries) are omitted."""
+        out: dict[str, str] = {}
+        for url, selected in self._selection.items():
+            selector = _compress_indexes(selected)
+            if selector:
+                out[url] = selector
+        return out
 
 
 class DownloadTab(QWidget):
@@ -141,6 +459,12 @@ class DownloadTab(QWidget):
         self._inspect_worker: PlaylistInspectWorker | None = None
         self._info_worker: FileSizeWorker | None = None
         self._batch: BatchState | None = None
+        #: Per-URL settings overrides (DownloadOverrideDialog). Keyed by the
+        #: exact URL string; lives across batches until cleared/reset.
+        self._url_overrides: dict[str, dict] = {}
+        #: Playlist entries from the last inspect, for subset selection
+        #: ({url: [(playlist_index, title), ...]}).
+        self._playlist_entries: dict[str, list[tuple[int, str]]] = {}
         #: Last file (or folder, for playlists) that finished — what the
         #: "Open last result" button opens (the status line alone only said
         #: "Cleaned N file(s)…" with no way to act on it).
@@ -227,6 +551,10 @@ class DownloadTab(QWidget):
         self.queue_list.setMinimumHeight(90)
         self.queue_list.setIconSize(QSize(14, 14))
         self.queue_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.queue_list.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.queue_list.customContextMenuRequested.connect(self._queue_context_menu)
         root.addWidget(self.queue_list, 1)
         # In-list empty state (P2): the Downloader had no placeholder at
         # all, so an empty queue was just a blank box.
@@ -267,8 +595,36 @@ class DownloadTab(QWidget):
             "Embed cover art. Works with mp3/m4a (audio) and mp4/mkv (video)."
         )
         chk_row.addWidget(self.embed_thumb_chk)
+        self.subtitles_chk = QCheckBox("Subtitles")
+        self.subtitles_chk.setToolTip(
+            "Download subtitles (auto-generated included, English preferred) "
+            "next to the media file"
+        )
+        chk_row.addWidget(self.subtitles_chk)
+        self.archives_btn = QPushButton("Archives…")
+        self.archives_btn.setToolTip(
+            "View/remove recorded 'already downloaded' entries (skip-duplicates)"
+        )
+        self.archives_btn.clicked.connect(self._open_archives)
+        chk_row.addWidget(self.archives_btn)
         chk_row.addStretch()
         root.addLayout(chk_row)
+
+        # Filename template row — advanced, collapsed into a single field.
+        tpl_row = QHBoxLayout()
+        self.filename_tpl_label = QLabel("Filename:")
+        self.filename_tpl_label.setToolTip(
+            "yt-dlp output template (see yt-dlp docs for %()s fields). "
+            "Leave empty for the default."
+        )
+        tpl_row.addWidget(self.filename_tpl_label)
+        self.filename_tpl_input = QLineEdit(self._settings.get_str("filename_template", ""))
+        self.filename_tpl_input.setPlaceholderText(
+            "default: %(title)s [%(height)sp].%(ext)s (video) / %(title)s.%(ext)s (audio)"
+        )
+        self.filename_tpl_input.setAccessibleName("Output filename template")
+        tpl_row.addWidget(self.filename_tpl_input, 1)
+        root.addLayout(tpl_row)
 
         # Cookie + browser helper row (for Instagram private, Vimeo private, etc.)
         cookie_row = QHBoxLayout()
@@ -428,6 +784,13 @@ class DownloadTab(QWidget):
         )
         self.open_last_btn.clicked.connect(self._open_last_result)
         btn_row.addWidget(self.open_last_btn)
+        self.open_last_folder_btn = QPushButton("Open folder")
+        self.open_last_folder_btn.setEnabled(False)
+        self.open_last_folder_btn.setToolTip(
+            "Open the folder containing the last finished result"
+        )
+        self.open_last_folder_btn.clicked.connect(self._open_last_folder)
+        btn_row.addWidget(self.open_last_folder_btn)
         root.addLayout(btn_row)
 
         self.dl_progress = QProgressBar()
@@ -471,7 +834,8 @@ class DownloadTab(QWidget):
             self.download_btn, self.add_queue_btn, self.url_input,
             self.remove_btn, self.clear_btn, self.info_btn,
             self.audio_only_chk, self.skip_dup_chk, self.clean_chk,
-            self.embed_meta_chk, self.embed_thumb_chk,
+            self.embed_meta_chk, self.embed_thumb_chk, self.subtitles_chk,
+            self.filename_tpl_input, self.archives_btn,
             self.cookies_browser_chk, self.cookie_path_btn,
             self.browser_helper_chk, self.browser_helper_copy_btn,
             self.clean_tags_input, self.res_combo, self.container_combo,
@@ -496,10 +860,14 @@ class DownloadTab(QWidget):
         set_controls_busy(self._batch_settings_widgets, busy)
 
     def _set_last_result(self, path: Path) -> None:
-        """Publish the file/folder that just finished to the Open button."""
+        """Publish the file/folder that just finished to the Open buttons."""
         self._last_result = path
         self.open_last_btn.setEnabled(True)
         self.open_last_btn.setToolTip(f"Open last result: {path}")
+        self.open_last_folder_btn.setEnabled(True)
+        self.open_last_folder_btn.setToolTip(
+            f"Open the folder containing: {path}"
+        )
 
     def _open_last_result(self) -> None:
         """Open the last finished result (P2: the status line only said so)."""
@@ -507,6 +875,17 @@ class DownloadTab(QWidget):
             return
         if not open_result(self._last_result):
             self.status_label.setText(f"Result not found: {self._last_result}")
+
+    def _open_last_folder(self) -> None:
+        """Open the folder that holds the last result (or the result itself
+        when it is a folder, e.g. a playlist output)."""
+        if self._last_result is None:
+            return
+        target = self._last_result
+        if target.is_dir():
+            open_in_explorer(str(target))
+        else:
+            open_in_explorer(str(target.parent))
 
     # ------------------------------------------------------------------ #
     #  Idle-state sync + guarded shortcuts (P3)                            #
@@ -647,10 +1026,76 @@ class DownloadTab(QWidget):
         )
         for row in rows:
             if 0 <= row < len(self.current_batch):
-                self.current_batch.pop(row)
+                url = self.current_batch.pop(row)
+                self._url_overrides.pop(url, None)
             self.queue_list.takeItem(row)
         self._sync_queue_actions()
         self.status_label.setText(f"Queue: {len(self.current_batch)} URL(s).")
+
+    def _queue_context_menu(self, pos) -> None:
+        """Right-click on a queue row: per-URL download settings."""
+        if self._batch is not None:
+            return
+        item = self.queue_list.itemAt(pos)
+        if item is None:
+            return
+        row = self.queue_list.row(item)
+        if not (0 <= row < len(self.current_batch)):
+            return
+        url = self.current_batch[row]
+        current = self._url_overrides.get(url, {})
+        menu = QMenu(self)
+        act = menu.addAction(
+            "Edit settings…" if current else "Settings for this URL…"
+        )
+        act.triggered.connect(
+            lambda checked=False, u=url, c=current: self._edit_url_override(u, c, row)
+        )
+        if current:
+            reset = menu.addAction("Reset to batch settings")
+            reset.triggered.connect(
+                lambda checked=False, u=url: self._clear_url_override(u)
+            )
+        menu.exec(self.queue_list.viewport().mapToGlobal(pos))
+
+    def _edit_url_override(self, url: str, current: dict, row: int) -> None:
+        dlg = DownloadOverrideDialog(self, current)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        overrides = dlg.overrides()
+        if overrides:
+            self._url_overrides[url] = overrides
+            self._mark_override_row(row, url)
+        else:
+            self._clear_url_override(url, row=row)
+
+    def _clear_url_override(self, url: str, row: int = -1) -> None:
+        self._url_overrides.pop(url, None)
+        if row < 0:
+            try:
+                row = self.current_batch.index(url)
+            except ValueError:
+                return
+        self._mark_override_row(row, url)
+
+    def _mark_override_row(self, row: int, url: str) -> None:
+        item = self.queue_list.item(row)
+        if item is None:
+            return
+        current = self._url_overrides.get(url, {})
+        if current:
+            parts = []
+            if current.get("audio_only"):
+                parts.append("audio")
+            if current.get("height"):
+                parts.append(f"{current['height']}p")
+            if current.get("container"):
+                parts.append(current["container"])
+            if current.get("bitrate"):
+                parts.append(f"{current['bitrate']}kbps")
+            item.setToolTip(f"{url}\nOverrides: {', '.join(parts)}")
+        else:
+            item.setToolTip(url)
 
     def _clear_queue(self) -> None:
         # Confirm once the queue is big enough to hurt to rebuild (P3) —
@@ -668,6 +1113,7 @@ class DownloadTab(QWidget):
                 return
         self.current_batch.clear()
         self.queue_list.clear()
+        self._url_overrides.clear()
         self._sync_queue_actions()
         self.status_label.setText("Queue cleared.")
 
@@ -902,7 +1348,12 @@ class DownloadTab(QWidget):
             embed_metadata=self.embed_meta_chk.isChecked(),
             embed_thumbnail=self.embed_thumb_chk.isChecked(),
             archive_path=self._resolve_archive(audio_only),
+            subtitle=self.subtitles_chk.isChecked(),
+            filename_template=self.filename_tpl_input.text().strip() or None,
+            overrides=dict(self._url_overrides),
         )
+        if batch.filename_template:
+            self._settings.set_value("filename_template", batch.filename_template)
         self._batch = batch
         self.batch_started.emit()
 
@@ -940,9 +1391,16 @@ class DownloadTab(QWidget):
             self._inspect_worker.progress.connect(self.status_label.setText)
             self._inspect_worker.done.connect(self._on_inspect_done)
             self._inspect_worker.error.connect(self._on_inspect_error)
+            self._inspect_worker.entries_available.connect(
+                self._on_playlist_entries
+            )
             self._inspect_worker.start()
         else:
             self._kick_next()
+
+    def _open_archives(self) -> None:
+        """Open the skip-duplicates archive manager dialog."""
+        ArchiveManagerDialog(self).exec()
 
     def _resolve_archive(self, audio_only: bool) -> str | None:
         """Locate the skip-duplicates archive, migrating the legacy
@@ -984,7 +1442,46 @@ class DownloadTab(QWidget):
                 # huge playlist doesn't silently throw the whole queue away.
                 self._reset_after_batch(clear_queue=False)
                 return
+        # Offer playlist subset selection (pick which entries to download).
+        self._offer_playlist_subset()
         self._kick_next()
+
+    def _on_playlist_entries(self, entries_by_url: dict) -> None:
+        """Remember playlist entries from the inspect worker for subset
+        selection. Runs on the GUI thread (queued signal delivery)."""
+        if self._batch is None:
+            return
+        self._playlist_entries = {
+            url: entries for url, entries in entries_by_url.items()
+            if isinstance(entries, list)
+        }
+
+    def _offer_playlist_subset(self) -> None:
+        """Show the "choose playlist items" dialog when any queued playlist
+        exposed entries, and store the user's per-URL selection as an
+        override (playlist_items selector)."""
+        if self._batch is None or not self._playlist_entries:
+            return
+        dlg = PlaylistSubsetDialog(self, self._playlist_entries)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        # Only URLs the user trimmed get a playlist_items override.
+        for url, selector in dlg.selectors().items():
+            override = self._url_overrides.setdefault(url, {})
+            override["playlist_items"] = selector
+            # Keep the *running* batch in sync too: it snapshotted overrides
+            # before the inspect/dialog ran.
+            batch_override = self._batch.overrides.setdefault(url, {})
+            batch_override["playlist_items"] = selector
+            # Reflect the subset choice in the queue row tooltip.
+            try:
+                row = self.current_batch.index(url)
+            except ValueError:
+                continue
+            item = self.queue_list.item(row)
+            if item is not None and override.get("playlist_items"):
+                existing = item.toolTip() or url
+                item.setToolTip(f"{existing}\nPlaylist subset: {selector}")
 
     def _on_inspect_error(self, url: str, msg: str) -> None:
         """Called when PlaylistInspectWorker hits a network/parse error."""
@@ -1023,6 +1520,8 @@ class DownloadTab(QWidget):
             self._reset_after_batch()
             return
         url = batch.urls[batch.idx]
+        # Apply any per-URL overrides (right-click → settings) for this item.
+        eff = batch.settings_for(url)
         idx_label = f"[{batch.idx + 1}/{batch.total}]"
         self.status_label.setText(f"{idx_label} Starting: {url}")
         self.dl_progress.setValue(0)
@@ -1037,23 +1536,27 @@ class DownloadTab(QWidget):
 
         self.worker = DownloadWorker(
             url=url,
-            height=batch.height,
-            container=batch.container,
-            bitrate=batch.bitrate,
-            outdir=batch.outdir,
-            audio_only=batch.audio_only,
+            height=eff.height,
+            container=eff.container,
+            bitrate=eff.bitrate,
+            outdir=eff.outdir,
+            audio_only=eff.audio_only,
             idx_label=idx_label,
-            clean_tags=batch.clean_tags,
+            clean_tags=eff.clean_tags,
             playlist=self._is_playlist_url(url),
-            archive_path=batch.archive_path,
-            embed_metadata=batch.embed_metadata,
-            embed_thumbnail=batch.embed_thumbnail,
+            archive_path=eff.archive_path,
+            embed_metadata=eff.embed_metadata,
+            embed_thumbnail=eff.embed_thumbnail,
             cookie_path=self.cookie_path if self.cookie_path else None,
             cookies_from_browser=self.cookies_from_browser,
+            playlist_items=eff.playlist_items,
+            filename_template=eff.filename_template,
+            subtitles=eff.subtitle,
         )
         self._tracker.track(self.worker)
         self.worker.progress.connect(self._on_dl_progress)
         self.worker.status.connect(self.status_label.setText)
+        self.worker.entry_changed.connect(self._on_dl_entry_changed)
         self.worker.finished_ok.connect(self._on_item_ok)
         self.worker.failed.connect(self._on_item_fail)
         self.worker.start()
@@ -1074,6 +1577,21 @@ class DownloadTab(QWidget):
         if fmt != self._eta_format:
             self._eta_format = fmt
             self.dl_progress.setFormat(fmt)
+
+    def _on_dl_entry_changed(self, label: str) -> None:
+        """Point the progress-bar label at the entry now downloading.
+
+        Playlist runs carry per-entry indices (playlist_index/playlist_count),
+        so the bar should read "[3/150] 42%" rather than the batch-level
+        "[1/1]" — the latter is meaningless when the batch is a single
+        playlist URL. Single-video runs emit their batch label, which is
+        unchanged.
+        """
+        if self._batch is None:
+            return
+        self._eta_label = f"{label} %p%"
+        self._eta_format = self._eta_label
+        self.dl_progress.setFormat(self._eta_label)
 
     def _on_item_ok(self, path: str) -> None:
         batch = self._batch
@@ -1119,6 +1637,12 @@ class DownloadTab(QWidget):
                     )
                     completed = True
                     self._set_last_result(final_path)
+                    # Default completion line; the cleaned/missing notes below
+                    # override it when they apply (P: a single download used
+                    # to leave only the worker's last progress line).
+                    self.status_label.setText(
+                        f"[{batch.idx + 1}/{batch.total}] Done → {final_path.name}"
+                    )
                 else:
                     # yt-dlp can report success for something we cannot find
                     # (removed/moved externally, or a path we failed to

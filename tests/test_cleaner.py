@@ -51,6 +51,35 @@ class TestCleanTitle:
         # Indonesian tags
         ("Lagu Bagus (Video Lirik)",          "Lagu Bagus"),
         ("Lagu Bagus [Lirik]",                "Lagu Bagus"),
+        # Version / format markers
+        ("Song Title (Studio Version)",       "Song Title"),
+        ("Song Title (Album Version)",        "Song Title"),
+        ("Song Title (Clean Version)",        "Song Title"),
+        ("Song Title (Explicit Version)",     "Song Title"),
+        ("Song Title (Radio Edit)",           "Song Title"),
+        ("Song Title (Single Edit)",          "Song Title"),
+        ("Song Title (Instrumental)",         "Song Title"),
+        ("Song Title (Instrumental Version)", "Song Title"),
+        ("Song Title (A Cappella)",           "Song Title"),
+        ("Song Title (Acapella)",             "Song Title"),
+        ("Song Title (Unplugged)",            "Song Title"),
+        ("Song Title (Piano Version)",        "Song Title"),
+        ("Song Title (Full Song)",            "Song Title"),
+        ("Song Title (Full Video)",           "Song Title"),
+        # Quality markers
+        ("Song Title [8K]",         "Song Title"),
+        ("Song Title [UHD]",        "Song Title"),
+        ("Song Title [Ultra HD]",   "Song Title"),
+        ("Song Title [HDR]",        "Song Title"),
+        ("Song Title (High Quality)", "Song Title"),
+        # Mixed forms
+        ("Song Title (M/V)",        "Song Title"),
+        ("Song Title (Video Clip)", "Song Title"),
+        # Spanish / Portuguese
+        ("Canción (En Vivo)",       "Canción"),
+        ("Música (Ao Vivo)",        "Música"),
+        ("Canción (Letra)",         "Canción"),
+        ("Canción (Videoclip)",     "Canción"),
         # Separator forms
         ("Artist - Song | Official Music Video", "Artist - Song"),
         ("Artist - Song / Lyric Video",          "Artist - Song"),
@@ -59,6 +88,7 @@ class TestCleanTitle:
         ("Song  |  Official Video  |  Artist",   "Song - Artist"),
         # Multiple tags in one title
         ("Song (Official Music Video) [HD]",   "Song"),
+        ("Song (Studio Version) [HDR]",        "Song"),
         # No tag — title unchanged
         ("Just A Song", "Just A Song"),
         # Empty
@@ -68,6 +98,22 @@ class TestCleanTitle:
     ])
     def test_common_shapes(self, title, expected):
         assert clean_title(title, DEFAULT_CLEAN_TAGS) == expected
+
+    @pytest.mark.parametrize("title", [
+        # Words that must NOT be treated as fluff when they are part of a
+        # real name — bare common words are deliberately not in the defaults.
+        "Clean Bandit - Rather Be",
+        "The Single Life",
+        "Video Games",
+        "Original Broadway Cast",
+        "Studio Ghibli Medley",
+        "Piano Man",
+        "Radioactive",
+        "High Hopes",
+        "Album One",
+    ])
+    def test_real_names_survive(self, title):
+        assert clean_title(title, DEFAULT_CLEAN_TAGS) == title
 
     def test_longest_tag_wins_first(self):
         """'Official Music Video' must beat 'Music Video'. If shorter comes

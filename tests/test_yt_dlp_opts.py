@@ -150,6 +150,36 @@ class TestBuildFormatOpts:
         opts = _audio_opts(embed_thumbnail=True, container="aac")
         assert "writethumbnail" not in opts
 
+    def test_custom_filename_template_video(self):
+        opts = build_format_opts(
+            audio_only=False, height=None, container="mp4", bitrate=0,
+            embed_metadata=False, embed_thumbnail=False, outdir="/out",
+            archive_path=None, playlist=False,
+            filename_template="%(title)s [%(id)s].%(ext)s",
+        )
+        assert opts["outtmpl"].endswith("%(title)s [%(id)s].%(ext)s")
+
+    def test_custom_filename_template_audio(self):
+        opts = _audio_opts(filename_template="%(artist)s - %(title)s.%(ext)s")
+        assert opts["outtmpl"].endswith("%(artist)s - %(title)s.%(ext)s")
+
+    def test_subtitles_opts_enabled(self):
+        opts = _audio_opts(subtitles=True)
+        assert opts["writesubtitles"] is True
+        assert opts["writeautomaticsub"] is True
+        assert "en" in opts["subtitleslangs"]
+
+    def test_subtitles_absent_by_default(self):
+        opts = _audio_opts()
+        assert "writesubtitles" not in opts
+
+    def test_playlist_items_passthrough(self):
+        opts = _audio_opts(playlist=True, playlist_items="1,3,5-10")
+        assert opts["playlist_items"] == "1,3,5-10"
+
+    def test_no_playlist_items_by_default(self):
+        assert "playlist_items" not in _audio_opts()
+
 
 # -- build_dry_opts ----------------------------------------------------------
 

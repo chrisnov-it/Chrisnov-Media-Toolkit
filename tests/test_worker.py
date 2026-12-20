@@ -16,6 +16,7 @@ from yt_dlp.utils import DownloadCancelled
 from app.worker import (
     DownloadWorker,
     FileSizeWorker,
+    PlaylistInspectWorker,
     _CancelledError,
     _PlaylistLogger,
     ytdlp_update_hint,
@@ -267,6 +268,24 @@ class TestPlaylistOpts:
         assert "logger" not in opts
         assert "sleep_interval" not in opts
         assert opts["noplaylist"] is True
+
+    def test_playlist_items_passthrough(self, tmp_path):
+        w = _download_worker(tmp_path, playlist=True)
+        w.playlist_items = "1,3,5-10"
+        opts = w._build_opts()
+        assert opts["playlist_items"] == "1,3,5-10"
+
+    def test_filename_template_passthrough(self, tmp_path):
+        w = _download_worker(tmp_path, playlist=False)
+        w.filename_template = "%(title)s [%(id)s].%(ext)s"
+        opts = w._build_opts()
+        assert opts["outtmpl"].endswith("%(title)s [%(id)s].%(ext)s")
+
+    def test_subtitles_passthrough(self, tmp_path):
+        w = _download_worker(tmp_path, playlist=False)
+        w.subtitles = True
+        opts = w._build_opts()
+        assert opts["writesubtitles"] is True
 
 
 class TestPlaylistRun:
@@ -522,3 +541,251 @@ class TestSingleVideoRun:
         w.run()
 
         assert fails == ["ERROR: forbidden"]
+
+
+class _FakeIE:
+    """Stub extractor for _is_archived — matches a hardcoded temp ID."""
+
+    def __init__(self, temp_id: str):
+        self.temp_id = temp_id
+
+    def suitable(self, url: str) -> bool:
+        return "youtu.be" in url or "youtube.com" in url
+
+    def get_temp_id(self, url: str) -> str:
+        return self.temp_id
+
+
+class _ArchivedYoutubeDL:
+    """Fake YoutubeDL whose extract_info() returns None (the archive
+    short-circuit) and which exposes a minimal _ies registry."""
+
+    def __init__(self, opts):
+        self.opts = opts
+        self._ies = {"youtube": _FakeIE("Ls63tfMgE5A")}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download=False):
+        return None
+
+
+def _archive_worker(tmp_path, archive_exists: bool) -> DownloadWorker:
+    archive = tmp_path / "archive_audio.txt"
+    if archive_exists:
+        archive.write_text("youtube Ls63tfMgE5A\n", encoding="utf-8")
+    return DownloadWorker(
+        url="https://www.youtube.com/watch?v=Ls63tfMgE5A",
+        height=None, container="mp3", bitrate=128, outdir=str(tmp_path),
+        audio_only=True, archive_path=str(archive),
+    )
+
+
+class TestSingleVideoArchiveSkip:
+    """When a URL is already in the skip-duplicates archive, yt-dlp's
+    extract_info() returns None without downloading (it short-circuits on
+    the archive check). The worker must say so plainly instead of the
+    generic 'Could not fetch video info'."""
+    def test_archived_url_emits_clear_message(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.worker.YoutubeDL", _ArchivedYoutubeDL)
+        w = _archive_worker(tmp_path, archive_exists=True)
+        fails: list[str] = []
+        w.failed.connect(fails.append)
+
+        w.run()
+
+        assert len(fails) == 1
+        assert "already been downloaded" in fails[0]
+        assert "skip-duplicates" in fails[0]
+
+    def test_unarchived_none_keeps_generic_message(self, monkeypatch, tmp_path):
+        """Archive file exists but does not contain this video: keep the
+        original generic message (a real fetch failure)."""
+        monkeypatch.setattr("app.worker.YoutubeDL", _ArchivedYoutubeDL)
+        w = _archive_worker(tmp_path, archive_exists=False)
+        fails: list[str] = []
+        w.failed.connect(fails.append)
+
+        w.run()
+
+        assert fails == ["Could not fetch video info"]
+
+    def test_no_archive_path_keeps_generic_message(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.worker.YoutubeDL", _ArchivedYoutubeDL)
+        w = DownloadWorker(
+            url="https://www.youtube.com/watch?v=Ls63tfMgE5A",
+            height=None, container="mp3", bitrate=128, outdir=str(tmp_path),
+            audio_only=True, archive_path=None,
+        )
+        fails: list[str] = []
+        w.failed.connect(fails.append)
+
+        w.run()
+
+        assert fails == ["Could not fetch video info"]
+
+    def test_is_archived_detects_existing_entry(self, tmp_path):
+        archive = tmp_path / "archive_audio.txt"
+        archive.write_text("youtube Ls63tfMgE5A\n", encoding="utf-8")
+        w = _archive_worker(tmp_path, archive_exists=True)
+        assert w._is_archived(_ArchivedYoutubeDL({"quiet": True}), w.url) is True
+
+    def test_is_archived_misses_absent_entry(self, tmp_path):
+        archive = tmp_path / "archive_audio.txt"
+        archive.write_text("youtube OTHERVIDEO\n", encoding="utf-8")
+        w = DownloadWorker(
+            url="https://www.youtube.com/watch?v=Ls63tfMgE5A",
+            height=None, container="mp3", bitrate=128, outdir=str(tmp_path),
+            audio_only=True, archive_path=str(archive),
+        )
+        assert w._is_archived(_ArchivedYoutubeDL({"quiet": True}), w.url) is False
+
+
+class TestPlaylistEntryLabel:
+    """Playlist downloads must show per-entry position (3/150) instead of
+    the batch-level 1/1 — the batch label is meaningless when the batch is
+    a single playlist URL."""
+
+    def _worker(self, tmp_path) -> DownloadWorker:
+        return DownloadWorker(
+            url="https://www.youtube.com/playlist?list=PL1",
+            height=None, container="mp4", bitrate=128, outdir=str(tmp_path),
+            audio_only=False, playlist=True, idx_label="[1/1]",
+        )
+
+    def test_hook_uses_playlist_position(self, tmp_path):
+        w = self._worker(tmp_path)
+        statuses: list[str] = []
+        w.status.connect(statuses.append)
+        w._hook({
+            "status": "downloading",
+            "downloaded_bytes": 5_000_000,
+            "total_bytes": 10_000_000,
+            "speed": 2_000_000,
+            "info_dict": {"playlist_index": 3, "playlist_count": 150},
+        })
+        assert statuses and statuses[0].startswith("[3/150]")
+
+    def test_hook_falls_back_to_batch_label(self, tmp_path):
+        w = self._worker(tmp_path)
+        statuses: list[str] = []
+        w.status.connect(statuses.append)
+        # No playlist index -> batch label preserved.
+        w._hook({
+            "status": "downloading",
+            "downloaded_bytes": 1,
+            "total_bytes": 2,
+            "speed": 1_000_000,
+            "info_dict": {},
+        })
+        assert statuses and statuses[0].startswith("[1/1]")
+
+    def test_entry_changed_emits_playlist_position(self, tmp_path):
+        w = self._worker(tmp_path)
+        labels: list[str] = []
+        w.entry_changed.connect(labels.append)
+        w._hook({
+            "status": "downloading",
+            "downloaded_bytes": 1,
+            "total_bytes": 2,
+            "speed": 1_000_000,
+            "info_dict": {"playlist_index": 3, "playlist_count": 150},
+        })
+        assert labels == ["[3/150]"]
+
+    def test_entry_changed_emits_only_on_change(self, tmp_path):
+        w = self._worker(tmp_path)
+        labels: list[str] = []
+        w.entry_changed.connect(labels.append)
+        w._hook({
+            "status": "downloading",
+            "downloaded_bytes": 1,
+            "total_bytes": 2,
+            "speed": 1_000_000,
+            "info_dict": {"playlist_index": 3, "playlist_count": 150},
+        })
+        w._hook({
+            "status": "downloading",
+            "downloaded_bytes": 2,
+            "total_bytes": 2,
+            "speed": 1_000_000,
+            "info_dict": {"playlist_index": 4, "playlist_count": 150},
+        })
+        assert labels == ["[3/150]", "[4/150]"]
+
+
+class _FakeInspectYoutubeDL:
+    """Record the opts and return a canned playlist info for
+    PlaylistInspectWorker."""
+
+    def __init__(self, opts):
+        self.opts = opts
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def extract_info(self, url, download=False):
+        return {
+            "title": "My List",
+            "playlist_count": 3,
+            "entries": [
+                {"id": "a", "title": "First"},
+                {"id": "b", "title": "Second"},
+                {"id": "c", "title": "Third"},
+            ],
+        }
+
+
+class TestPlaylistInspectWorker:
+    def test_emits_entries_for_subset_selection(self, monkeypatch):
+        monkeypatch.setattr(
+            "app.worker.YoutubeDL", _FakeInspectYoutubeDL
+        )
+        w = PlaylistInspectWorker(
+            ["https://www.youtube.com/playlist?list=PL1"],
+            audio_only=False, threshold=50,
+        )
+        entries_by_url: dict = {}
+        done: list = []
+        w.entries_available.connect(lambda e: entries_by_url.update(e))
+        w.done.connect(done.append)
+
+        w.run()
+
+        # 3 entries < threshold 50 → the "big playlist" list is empty but
+        # still emitted as an empty list.
+        assert done == [[]]
+        assert list(entries_by_url) == [
+            "https://www.youtube.com/playlist?list=PL1"
+        ]
+        entries = entries_by_url["https://www.youtube.com/playlist?list=PL1"]
+        assert entries == [(1, "First"), (2, "Second"), (3, "Third")]
+
+    def test_entries_capped_to_max(self, monkeypatch):
+        class _Big(_FakeInspectYoutubeDL):
+            def extract_info(self, url, download=False):
+                n = PlaylistInspectWorker._MAX_ENTRIES_PER_PLAYLIST + 10
+                return {
+                    "title": "Big",
+                    "playlist_count": n,
+                    "entries": [
+                        {"id": str(i), "title": f"T{i}"} for i in range(n)
+                    ],
+                }
+
+        monkeypatch.setattr("app.worker.YoutubeDL", _Big)
+        w = PlaylistInspectWorker(
+            ["https://example.com/pl"], audio_only=False, threshold=1
+        )
+        entries_by_url: dict = {}
+        w.entries_available.connect(lambda e: entries_by_url.update(e))
+        w.run()
+        entries = entries_by_url["https://example.com/pl"]
+        assert len(entries) == PlaylistInspectWorker._MAX_ENTRIES_PER_PLAYLIST

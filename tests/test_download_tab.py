@@ -9,7 +9,11 @@ instantiating the widget.
 
 import json
 
-from app.download_tab import BatchState, DownloadTab
+from app.download_tab import (
+    BatchState,
+    DownloadTab,
+    _compress_indexes,
+)
 
 
 def _batch(tmp_path):
@@ -87,6 +91,72 @@ class TestCollectPlaylistFiles:
         )
 
         assert failed == 0
+
+
+class TestCompressIndexes:
+    def test_empty(self):
+        assert _compress_indexes(set()) == ""
+
+    def test_single(self):
+        assert _compress_indexes({5}) == "5"
+
+    def test_runs_and_singles(self):
+        assert _compress_indexes({1, 2, 3, 5, 8, 9}) == "1-3,5,8-9"
+
+    def test_unsorted_input(self):
+        assert _compress_indexes({9, 1, 2}) == "1-2,9"
+
+
+class TestBatchStateOverrides:
+    def _state(self, tmp_path, **kw):
+        base = dict(
+            urls=["https://example.com/a", "https://example.com/b"],
+            outdir=str(tmp_path),
+            audio_only=False,
+            height=1080,
+            container="mp4",
+            bitrate=192,
+            clean_tags=[],
+            embed_metadata=False,
+            embed_thumbnail=False,
+            archive_path=None,
+            subtitle=False,
+            filename_template=None,
+            playlist_items=None,
+        )
+        base.update(kw)
+        return BatchState(**base)
+
+    def test_settings_for_uses_batch_defaults(self, tmp_path):
+        s = self._state(tmp_path)
+        eff = s.settings_for("https://example.com/a")
+        assert eff.audio_only is False
+        assert eff.height == 1080
+        assert eff.container == "mp4"
+        assert eff.bitrate == 192
+
+    def test_settings_for_applies_override(self, tmp_path):
+        s = self._state(
+            tmp_path,
+            overrides={"https://example.com/a": {"audio_only": True, "container": "mp3"}},
+        )
+        eff = s.settings_for("https://example.com/a")
+        assert eff.audio_only is True
+        assert eff.container == "mp3"
+        # Un-overridden fields keep batch defaults; other URLs untouched.
+        assert eff.height == 1080
+        other = s.settings_for("https://example.com/b")
+        assert other.audio_only is False
+        assert other.container == "mp4"
+
+    def test_settings_for_playlist_items_override(self, tmp_path):
+        s = self._state(
+            tmp_path,
+            overrides={"https://example.com/a": {"playlist_items": "1-3"}},
+        )
+        eff = s.settings_for("https://example.com/a")
+        assert eff.playlist_items == "1-3"
+        assert s.settings_for("https://example.com/b").playlist_items is None
 
 
 class TestDiscoverPlaylistFiles:

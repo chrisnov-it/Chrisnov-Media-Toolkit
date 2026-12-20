@@ -60,6 +60,7 @@ from .history import DownloadHistory
 from .icon import mark_status
 from .progress import EtaEstimator
 from .settings import AppSettings
+from .tags import split_artist_title
 from .utils import (
     install_placeholder,
     open_in_explorer,
@@ -451,8 +452,10 @@ class AudioConverterTab(QWidget):
         act.triggered.connect(lambda checked=False, p=path: self._edit_tags(p))
         menu.exec(self.conv_file_list.viewport().mapToGlobal(pos))
 
-    def _probe_source_tags(self, path: Path) -> dict[str, str]:
-        """Best-effort read of existing metadata from the source file."""
+    def _probe_embedded_tags(self, path: Path) -> dict[str, str]:
+        """Best-effort read of the file's own embedded metadata (no filename
+        fallback) — used to tell the tag dialog whether it is pre-filling
+        from the file or from an "Artist - Song" filename."""
         out: dict[str, str] = {}
         try:
             import mutagen
@@ -491,10 +494,41 @@ class AudioConverterTab(QWidget):
         out["year"] = raw_year
         return out
 
+    def _probe_source_tags(self, path: Path) -> dict[str, str]:
+        """Best-effort read of existing metadata from the source file.
+
+        Fields missing from the file are filled from the filename when it
+        has an "Artist - Song" shape, so the tag editor opens pre-filled
+        instead of asking the user to retype what the file already tells
+        us (P: auto-fill on open).
+        """
+        out = self._probe_embedded_tags(path)
+        self._fill_from_filename(out, path)
+        return out
+
+    def _fill_from_filename(self, out: dict[str, str], path: Path) -> None:
+        """Fill missing title/artist from an "Artist - Song" filename."""
+        if out.get("title") and out.get("artist"):
+            return
+        split = split_artist_title(path.stem)
+        if not split:
+            return
+        artist, song = split
+        if not out.get("artist"):
+            out["artist"] = artist
+        if not out.get("title"):
+            out["title"] = song
+
     def _edit_tags(self, path: Path) -> None:
         """Open a dialog to set manual tags for one queued file."""
+        embedded = self._probe_embedded_tags(path)
+        split = split_artist_title(path.stem)
+        from_filename = split is not None and (not embedded.get("title") or not embedded.get("artist"))
         dialog = QDialog(self)
-        dialog.setWindowTitle(f"Edit tags — {path.name}")
+        title = f"Edit tags — {path.name}"
+        if from_filename:
+            title += "  (pre-filled from filename)"
+        dialog.setWindowTitle(title)
         dialog.setFixedWidth(360)
         form = QFormLayout(dialog)
 
@@ -523,8 +557,9 @@ class AudioConverterTab(QWidget):
             return
 
         values = {k: edits[k].text().strip() for k in edits}
-        if any(values.values()):
-            self._conv_tags[path] = values
+        non_empty = {k: v for k, v in values.items() if v}
+        if non_empty:
+            self._conv_tags[path] = non_empty
             # Reflect the override in the row tooltip.
             row = self._conv_files.index(path) if path in self._conv_files else -1
             if row >= 0:
@@ -532,7 +567,7 @@ class AudioConverterTab(QWidget):
                 if item is not None:
                     item.setToolTip(
                         str(path) + "\nManual tags: "
-                        + ", ".join(f"{k}={v}" for k, v in values.items() if v)
+                        + ", ".join(f"{k}={v}" for k, v in non_empty.items())
                     )
         else:
             self._conv_tags.pop(path, None)
@@ -733,6 +768,11 @@ class AudioConverterTab(QWidget):
 
         clean_tags = self._conv_clean_tags  # snapshotted in _conv_start
 
+        # Manual overrides from the tag editor (keyed by source path) and
+        # the source's own tags as the auto-fill fallback.
+        manual_tags = self._conv_tags.get(src, {}) or {}
+        source_tags = self._probe_source_tags(src)
+
         self.conv_status_label.setText(f"{idx_label} Preparing {src.name}...")
         self.conv_progress.setValue(0)
         self._eta_format = "%p%"
@@ -757,10 +797,13 @@ class AudioConverterTab(QWidget):
             trim_silence=self.conv_trim_chk.isChecked(),
             clean_tags=clean_tags,
             idx_label=idx_label,
-            meta_title=(self._conv_tags.get(src, {}) or {}).get("title"),
-            meta_artist=(self._conv_tags.get(src, {}) or {}).get("artist"),
-            meta_album=(self._conv_tags.get(src, {}) or {}).get("album"),
-            meta_year=(self._conv_tags.get(src, {}) or {}).get("year"),
+            # Manual overrides from the tag editor win; otherwise carry over
+            # the source's existing tags (or the filename's "Artist - Song"
+            # split) so conversions never silently drop metadata.
+            meta_title=manual_tags.get("title") or source_tags.get("title"),
+            meta_artist=manual_tags.get("artist") or source_tags.get("artist"),
+            meta_album=manual_tags.get("album") or source_tags.get("album"),
+            meta_year=manual_tags.get("year") or source_tags.get("year"),
         )
         self._tracker.track(self._conv_worker)
         self._conv_worker.progress.connect(self._on_conv_progress)

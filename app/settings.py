@@ -40,6 +40,14 @@ class AppSettings:
             return value != 0
         return default
 
+    def get_int(self, key: str, default: int = 0) -> int:
+        value = self._qs.value(key, default)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            return int(value.strip())
+        return default
+
     def set_value(self, key: str, value: object) -> None:
         self._qs.setValue(key, value)
 
