@@ -1,0 +1,29 @@
+# Created using update-winget-manifest.ps1
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: ChrisnovITSolutions.ChrisnovMediaToolkit
+PackageVersion: 1.1.0
+PackageLocale: en-US
+Publisher: Chrisnov IT Solutions
+PublisherUrl: https://chrisnov.com
+PublisherSupportUrl: https://github.com/chrisnov-it/Chrisnov-Media-Toolkit/issues
+PackageName: Chrisnov Media Toolkit
+PackageUrl: https://github.com/chrisnov-it/Chrisnov-Media-Toolkit
+License: MIT
+LicenseUrl: https://github.com/chrisnov-it/Chrisnov-Media-Toolkit/blob/main/LICENSE
+ShortDescription: Desktop media downloader and converter powered by yt-dlp and FFmpeg.
+Description: >-
+  Minimal cross-platform media downloader and converter built with PySide6,
+  yt-dlp, and FFmpeg. Download videos, playlists, or audio from YouTube and
+  1000+ sites, clean up titles and embedded metadata automatically, and
+  convert local audio or video files in batches.
+Tags:
+  - audio-converter
+  - downloader
+  - ffmpeg
+  - media
+  - video-converter
+  - yt-dlp
+ReleaseNotesUrl: https://github.com/chrisnov-it/Chrisnov-Media-Toolkit/releases/tag/v1.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0
