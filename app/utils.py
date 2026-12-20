@@ -159,6 +159,36 @@ def open_in_explorer(path: str) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
 
+def notify_finished(title: str, message: str) -> None:
+    """Give a visible/audible cue that a batch finished.
+
+    Best-effort and never raises: a notification is a nicety, not a feature
+    the batch should depend on. Uses a system-tray balloon when a tray is
+    available, and always plays a short beep as a fallback signal. Safe to
+    call without a QApplication (e.g. under unit tests): it simply no-ops.
+    """
+    try:
+        from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+        app = QApplication.instance()
+        if app is None:
+            # No QApplication (unit tests, headless imports): there is no
+            # UI to notify, and constructing Qt widgets here can abort.
+            return
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            icon = app.windowIcon()
+            if icon.isNull():
+                icon = QSystemTrayIcon.MessageIcon.Information
+            notifier = QSystemTrayIcon(icon)
+            notifier.show()
+            notifier.showMessage(
+                title, message, QSystemTrayIcon.MessageIcon.Information, 5000
+            )
+        app.beep()
+    except Exception:  # noqa: BLE001 — never let a notification crash the app
+        pass
+
+
 def scan_media_files(
     folder: Path,
     extensions: set[str],

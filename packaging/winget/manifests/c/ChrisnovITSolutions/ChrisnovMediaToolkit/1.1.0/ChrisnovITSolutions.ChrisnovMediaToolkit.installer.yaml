@@ -1,0 +1,17 @@
+# Created using update-winget-manifest.ps1
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: ChrisnovITSolutions.ChrisnovMediaToolkit
+PackageVersion: 1.1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: chrisnov-media-toolkit-v1.1.0-windows-x64-bundled.exe
+    PortableCommandAlias: chrisnov-media-toolkit
+ReleaseDate: 2026-12-20
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/chrisnov-it/Chrisnov-Media-Toolkit/releases/download/v1.1.0/chrisnov-media-toolkit-v1.1.0-windows-x64-bundled.zip
+    InstallerSha256: 46C5CF3C6268F5E7CCFE3C4AA5B2FE5E513031FB352ADF76BFD411290AF4506D
+ManifestType: installer
+ManifestVersion: 1.9.0

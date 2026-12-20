@@ -111,31 +111,33 @@ python3 -m venv .venv
 ## Using the app
 
 ### Downloader tab
-- **Start / URL box**: paste one or more links (one per line) and click **Start**. Progress shows as e.g. `[2/5] Downloading… 45% @ 2.3 MB/s`.
+- **Start / URL box**: paste one or more links (one per line) and click **Start**. Progress shows as e.g. `[2/5] Downloading… 45% @ 2.3 MB/s` (playlists show the real position inside the playlist, e.g. `[3/150]`).
 - **Info**: shows the video title, duration, and an estimated output size *before* you download.
 - **Audio only**: downloads just the sound (no video). Choose `mp3`/`m4a`/`opus` and a **bitrate** (96–320 kbps). For music, 192 kbps is already very good.
 - **Resolution**: Best / 1080p / 720p / 480p / 360p.
 - **Container**: `mp4`/`mkv`/`webm` for video; `mp3`/`m4a`/`opus` for audio.
-- **Clean title**: strips tags like “Official Music Video”, “Video Lirik”, etc. from filenames. Add your own tags (comma-separated) in the box.
+- **Clean title**: strips tags like “Official Music Video”, “Studio Version”, “Radio Edit”, “Video Lirik”, “En Vivo”, etc. from filenames. Add your own tags (comma-separated) in the box.
 - **Browse / Open**: choose the output folder / open it in your file manager.
 - **Embed metadata & thumbnail**: metadata embedding is on by default (and automatically cleans up title/artist splits, year, description, URL comments, and generic YouTube genres); cover art embedding supports `mp3`, `m4a`, `opus`, `mp4`, and `mkv` (off by default).
 - **Use browser cookies / Cookie file…**: for private or age-restricted content (Instagram private, Vimeo limited). See FAQ.
-- **Skip duplicates**: defaults on, skips things you already downloaded (great for resuming a stopped batch).
-- **Playlists**: paste a playlist URL (YouTube/Vimeo/Dailymotion); large playlists (>50 entries) ask for confirmation with a size estimate.
-- **Batch queue**: add many URLs and download them one after another; cancel mid-batch anytime.
+- **Skip duplicates**: defaults on, skips things you already downloaded (great for resuming a stopped batch). The **Archives…** button next to it shows every recorded “already downloaded” entry and lets you remove individual ones so those videos can download again.
+- **Subtitles**: downloads subtitles (auto-generated included, English preferred) alongside the media.
+- **Filename**: optional yt-dlp output template (e.g. `%(artist)s - %(title)s.%(ext)s`); leave empty for the default per-mode naming.
+- **Per-URL settings**: right-click any queued URL → **Settings for this URL…** to override audio-only/resolution/format/bitrate for just that item.
+- **Playlists**: paste a playlist URL (YouTube/Vimeo/Dailymotion); large playlists (>50 entries) ask for confirmation with a size estimate, and afterwards you can tick which entries to download. The batch runs one URL at a time; cancel mid-batch anytime. After a download, **Open last result** opens the file and **Open folder** opens where it landed.
 - **History**: search/filter past downloads by name, URL, type, or status. Double-click a completed item to open its folder, or a failed/missing item to re-download (right-click for more actions).
 
 ### Audio Converter tab
-Convert local audio files, or pull the audio out of local videos, to **mp3, m4a, opus, flac, or wav**. Options: bitrate, sample rate, loudness normalization (EBU R128), trim silence, per-file **Tags** editor, and **Folder** to batch a whole album. The progress bar shows a live ETA while converting.
+Convert local audio files, or pull the audio out of local videos, to **mp3, m4a, opus, flac, or wav**. Options: bitrate, sample rate, loudness normalization (EBU R128), trim silence, per-file **Tags** editor, and **Folder** to batch a whole album. The progress bar shows a live ETA while converting. The Tags dialog is pre-filled from the file's existing metadata (or from an `Artist - Song` filename) so you rarely have to type it by hand.
 
 ### Video Converter tab
-Convert local videos to **mp4, mkv, or webm**. Quality presets: **Keep quality / Balanced / Smaller file**. **Copy audio** (on by default) keeps your existing audio track when the container supports it; uncheck it to re-encode the audio. The progress bar shows a live ETA while converting.
+Convert local videos to **mp4, mkv, or webm**. Quality presets: **Keep quality / Balanced / Smaller file**. **Copy audio** (on by default) keeps your existing audio track when the container supports it; uncheck it to re-encode the audio. The progress bar shows a live ETA while converting, and the per-file Tags dialog auto-fills like the Audio Converter's.
 
 ### Drag & drop
 Drop a URL, some text, or a `.txt` file of URLs (one per line) onto the window to add them to the queue. Lines starting with `#` are ignored.
 
 ### Browser helper (experimental, developer-only)
-Enable **Browser helper (experimental)** in the Downloader tab, then copy the token and paste it into the companion Firefox extension (`browser-extension/` folder, load as a temporary add-on). Right-click any link/page → **Download with Chrisnov Media Toolkit** to queue it in the app. Everything stays on 127.0.0.1. This feature is experimental and intended for developers; it may change or be removed.
+Enable **Browser helper (experimental)** in the Downloader tab, then copy the token and paste it into the companion Firefox extension (`browser-extension/` folder, load as a temporary add-on). Right-click any link/page → **Download with Chrisnov Media Toolkit** to queue it in the app. Everything stays on 127.0.0.1. This feature is experimental and intended for developers; it may change or be removed. See [docs/browser-helper.md](docs/browser-helper.md) for setup and security details.
 
 ### Where files are saved
 The app remembers the last output folder you chose for each mode. The defaults are `~/Videos` (video) and `~/Music` (audio). Click **Open** next to **Browse** to jump straight to that folder.
@@ -158,7 +160,8 @@ The app remembers the last output folder you chose for each mode. The defaults a
 
 **Q: I cancelled mid‑batch. How do I continue without re‑downloading?**
 - Click **Start** again. **Skip duplicates** skips files already in the archive.
-- To re‑download from scratch, delete the archive file:
+- To re‑download a specific video from scratch: click **Archives…** next to Skip duplicates and remove its entry (or uncheck Skip duplicates for the whole batch).
+- To wipe the archive entirely, delete the file:
   ```bash
   rm ~/.config/chrisnov-media-toolkit/archive_audio.txt   # or archive_video.txt
   ```
@@ -191,6 +194,11 @@ The app remembers the last output folder you chose for each mode. The defaults a
 ## For developers / building standalone executables
 
 Building standalone executables, the project layout, and the internal architecture are documented in [`docs/BUILDING.md`](docs/BUILDING.md).
+
+Winget manifests are regenerated from a release artifact with
+[`scripts/update-winget-manifest.ps1`](scripts/update-winget-manifest.ps1)
+(e.g. `.\scripts\update-winget-manifest.ps1 -ArtifactPath .\dist\...bundled.zip -Url "https://github.com/.../releases/download/vX.Y.Z/...zip"`), then submitted to the
+[winget-pkgs](https://github.com/microsoft/winget-pkgs) community repo.
 
 ## License
 

@@ -32,6 +32,30 @@ DEFAULT_CLEAN_TAGS = [
     "HQ",
     "4K",
     "MV",
+    # --- version / format markers (unambiguous phrases) ---
+    "Studio Version",
+    "Album Version",
+    "Clean Version",
+    "Explicit Version",
+    "Radio Edit",
+    "Single Edit",
+    "Instrumental Version",
+    "Instrumental",
+    "A Cappella",
+    "Acapella",
+    "Unplugged",
+    "Piano Version",
+    "Full Song",
+    "Full Video",
+    # --- quality markers ---
+    "8K",
+    "UHD",
+    "Ultra HD",
+    "HDR",
+    "High Quality",
+    # --- mixed forms ---
+    "M/V",
+    "Video Clip",
     # --- Indonesian ---
     "Video Lirik",
     "Lirik Video",
@@ -44,6 +68,11 @@ DEFAULT_CLEAN_TAGS = [
     "Resmi",
     "Versi Akustik",
     "Live",
+    # --- Spanish / Portuguese ---
+    "En Vivo",
+    "Ao Vivo",
+    "Letra",
+    "Videoclip",
 ]
 
 

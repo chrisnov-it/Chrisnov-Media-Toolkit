@@ -64,7 +64,7 @@ from .theme import (
     with_aa_placeholder,
 )
 from .update_check import UpdateCheckWorker
-from .utils import open_in_explorer
+from .utils import notify_finished, open_in_explorer
 from .video_convert_tab import VideoConvertTab
 from .worker_tracking import WorkerTracker
 
@@ -108,13 +108,14 @@ class MainWindow(QWidget):
         #: at rest) shows; batch_finished appends "✓ Done (x/y)".
         self._base_title = f"Chrisnov Media Toolkit v{APP_VERSION}"
         self.setWindowTitle(self._base_title)
-        self.setMinimumSize(700, 480)
-        # 700 (not 620): the Downloader tab's natural height is ~605 px, so
-        # at 620 the progress bar and status line sat below the fold (65 px
-        # of scroll) — the batch's only progress feedback required scrolling
-        # to see. Everything fits without scrolling at the default size now;
-        # smaller windows still scroll via the per-tab QScrollArea.
-        self.resize(900, 700)
+        self.setMinimumSize(720, 520)
+        # 960x760 (was 900x700): the Downloader tab grew a filename-template
+        # row and a stricter checkbox row (Subtitles, Archives…), so its
+        # natural height is now ~650 px — the default has to cover the
+        # progress bar + status line without scrolling, plus headroom for the
+        # wider controls. The window scrolls under this floor, so small
+        # screens still work.
+        self.resize(960, 760)
         self.setAcceptDrops(True)
 
         self._settings = AppSettings()
@@ -146,11 +147,22 @@ class MainWindow(QWidget):
         self.video_tab.history_changed.connect(self.history_tab.refresh)
         self.history_tab.requeue_requested.connect(self._requeue_download)
         # Batch lifecycle → window title (P2: a finished batch used to leave
-        # no trace: no tray, no flash, no title change).
+        # no trace: no tray, no flash, no title change). Multiple tabs can
+        # run batches at once (download + convert), so the title follows the
+        # most recently started batch; when it finishes the title only shows
+        # "Done" if nothing else is still running.
+        self._title_owner = None
+        self._active_batch_pct: dict = {}
         for tab in (self.download_tab, self.audio_tab, self.video_tab):
-            tab.batch_started.connect(self._on_batch_started)
-            tab.batch_finished.connect(self._on_batch_finished)
-            tab.progress_changed.connect(self._on_batch_progress)
+            tab.batch_started.connect(
+                lambda t=tab: self._on_batch_started(t)
+            )
+            tab.batch_finished.connect(
+                lambda done, total, t=tab: self._on_batch_finished(done, total, t)
+            )
+            tab.progress_changed.connect(
+                lambda pct, t=tab: self._on_batch_progress(pct, t)
+            )
 
         # AA-compliant placeholder text for every QLineEdit in the window.
         # Set on the window (not the app) so children inherit it and the
@@ -166,26 +178,51 @@ class MainWindow(QWidget):
     #  Batch completion → window title + taskbar attention                #
     # ------------------------------------------------------------------ #
 
-    def _on_batch_started(self) -> None:
-        """Drop any "✓ Done" marker as soon as a new batch is running."""
+    def _on_batch_started(self, tab) -> None:
+        """Drop any "✓ Done" marker as soon as a new batch is running, and
+        make this tab the title owner (the most recently started batch)."""
+        self._title_owner = tab
         if self.windowTitle() != self._base_title:
             self.setWindowTitle(self._base_title)
 
-    def _on_batch_finished(self, done: int, total: int) -> None:
+    def _on_batch_finished(self, done: int, total: int, tab) -> None:
         """Mark the title and ask the taskbar for attention.
 
         The app had no completion signal anywhere — the window title only
         ever showed the version, so a long batch finishing in the background
         was invisible. QApplication.alert() flashes the taskbar entry until
         the window is focused (a no-op when it is already active).
-        """
-        self.setWindowTitle(f"✓ Done ({done}/{total}) — {self._base_title}")
-        QApplication.alert(self, 5000)
 
-    def _on_batch_progress(self, pct: int) -> None:
+        Only the title owner's finish stamps the title; if another batch is
+        still running, ownership hands off to it so its live progress keeps
+        showing instead of being replaced by a "Done" note.
+        """
+        if tab is self._title_owner:
+            remaining = [
+                t for t in (self.download_tab, self.audio_tab, self.video_tab)
+                if t is not tab and t.is_active
+            ]
+            if remaining:
+                self._title_owner = remaining[0]
+                pct = self._active_batch_pct.get(remaining[0])
+                self.setWindowTitle(
+                    f"{pct}% — {self._base_title}" if pct is not None
+                    else self._base_title
+                )
+            else:
+                self.setWindowTitle(f"✓ Done ({done}/{total}) — {self._base_title}")
+                QApplication.alert(self, 5000)
+                notify_finished(
+                    "Batch finished",
+                    f"{done} of {total} items completed.",
+                )
+
+    def _on_batch_progress(self, pct: int, tab) -> None:
         """Reflect live progress in the window title while a batch runs."""
-        if any(t.is_active for t in (self.download_tab, self.audio_tab, self.video_tab)):
-            self.setWindowTitle(f"{pct}% — {self._base_title}")
+        if tab is not self._title_owner:
+            return
+        self._active_batch_pct[tab] = pct
+        self.setWindowTitle(f"{pct}% — {self._base_title}")
 
     # ------------------------------------------------------------------ #
     #  Theme change handling                                                #
@@ -487,6 +524,11 @@ class MainWindow(QWidget):
         ):
             self._tabs.setTabToolTip(i, tip)
         self._refresh_tab_icons()
+        # Remember the last-used tab across launches (single app instance).
+        last_tab = self._settings.get_int("ui/last_tab", 0)
+        if 0 <= last_tab < self._tabs.count():
+            self._tabs.setCurrentIndex(last_tab)
+        self._tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self._tabs)
 
         # F1 opens the About dialog from anywhere in the app
@@ -499,6 +541,10 @@ class MainWindow(QWidget):
         QShortcut(QKeySequence("Ctrl+O"), self).activated.connect(
             self._shortcut_open_output
         )
+
+    def _on_tab_changed(self, index: int) -> None:
+        """Persist the selected tab so the app reopens where you left off."""
+        self._settings.set_value("ui/last_tab", index)
 
     def _wrap_tab(self, widget: QWidget) -> QScrollArea:
         scroll = QScrollArea()

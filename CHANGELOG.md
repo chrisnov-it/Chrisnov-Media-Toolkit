@@ -6,6 +6,100 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-20
+
+### Added
+
+- **Per-item playlist progress** (`app/worker.py`, `app/download_tab.py`)
+  Playlist downloads now show the real position inside the playlist on the
+  status line and progress bar — `[3/150] 42% • ETA 00:10` instead of a
+  meaningless `[1/1]` (the old batch-level label was always `1/1` when the
+  batch was a single playlist URL). Data comes from yt-dlp's own
+  `playlist_index`/`playlist_count` fields; single-video runs keep their
+  batch label.
+- **Tag editor auto-fill** (`app/convert_tab.py`, `app/video_convert_tab.py`)
+  The per-file "Edit tags…" dialog (and conversions themselves) now carry
+  over the source file's existing Title/Artist/Album/Year automatically —
+  manual overrides still win. When the file has no embedded tags, a
+  `Artist - Song` filename is split to pre-fill Title/Artist, and the dialog
+  title notes "(pre-filled from filename)" in that case.
+- **Skip-duplicates archive manager** (`app/archives.py`,
+  `app/download_tab.py`)
+  A new **Archives…** button on the Downloader tab opens a dialog listing
+  every recorded "already downloaded" entry (audio and video). Remove an
+  entry to allow that video to download again — per-video, without turning
+  off Skip duplicates. Pure, unit-tested file helpers back it
+  (`tests/test_archives.py`).
+- **"Open folder" next to "Open last result"** (`app/download_tab.py`)
+  The Downloader tab now also opens the folder containing the last finished
+  result (or the folder itself for playlists).
+- **Remember the last-used tab** (`app/window.py`, `app/settings.py`)
+  The app reopens on the tab you last used instead of always the Downloader.
+- **Winget manifest regeneration script** (`scripts/update-winget-manifest.ps1`)
+  Reads `APP_VERSION` (or takes `-Version`), hashes a release zip, and
+  rewrites the three winget manifests (installer / locale / version) under
+  `packaging/winget/manifests/` — one command before opening a winget PR.
+- **Subtitles download** (`app/download_tab.py`, `app/yt_dlp_opts.py`)
+  A new **Subtitles** checkbox on the Downloader tab downloads subtitles
+  (auto-generated included, English preferred) alongside the media.
+- **Custom filename template** (`app/download_tab.py`,
+  `app/yt_dlp_opts.py`)
+  A "Filename:" field on the Downloader tab accepts a yt-dlp output
+  template (e.g. `%(artist)s - %(title)s.%(ext)s`). Empty = the default
+  per-mode template. The value is remembered across sessions.
+- **Per-URL download settings** (`app/download_tab.py`)
+  Right-click a queue row → **Settings for this URL…** to override
+  audio-only / resolution / container / bitrate for that one URL while the
+  rest of the batch keeps its defaults. Badges the row's tooltip with the
+  applied overrides; "Reset to batch settings" removes them.
+- **Playlist subset selection** (`app/worker.py`,
+  `app/download_tab.py`)
+  After a playlist is inspected you can pick which entries to download
+  (check/uncheck in a dialog). The selection is passed to yt-dlp as a
+  `playlist_items` selector (e.g. `1-3,5,8-9`), so only the chosen videos
+  are fetched.
+- **Completion notification** (`app/utils.py`, `app/window.py`)
+  When a batch (downloader or converter) finishes, a system-tray balloon
+  plus a beep announce it — alongside the existing taskbar flash.
+- **Larger default window** (`app/window.py`)
+  The default window is now 960×760 (was 900×700) and the minimum is
+  720×520 — the Downloader tab grew a filename-template row and a busier
+  checkbox row, so the larger default keeps the progress bar and status
+  line above the fold without scrolling.
+
+### Fixed
+
+- **Two concurrent batches fought over the window title**
+  (`app/window.py`) — Running a download and a conversion at the same time
+  let either batch overwrite the other's progress percentage, and the first
+  to finish stamped "✓ Done" over the still-running batch. The title now
+  follows the most recently started batch and hands off cleanly: a "Done"
+  marker is only shown when nothing else is still running.
+- **A single download left no completion line** (`app/download_tab.py`)
+  A successful single-video download (without Clean-title rename) left the
+  status bar showing the worker's last progress line; it now reports
+  `[i/n] Done → filename` unless a more specific note (cleaned/missing) applies.
+- **yt-dlp dependency drift** (`requirements.txt`) — the pin is bumped from
+  `2026.8.19` to `2026.10.26`, matching what is installed, tested, and
+  shipped in builds.
+- **Notification helper no-ops safely without a QApplication** (`app/utils.py`)
+  `notify_finished()` returns immediately when no QApplication exists, so
+  calling it from tests or headless contexts cannot crash the interpreter.
+
+### Changed
+
+- **Expanded default Clean-title tags** (`app/cleaner.py`)
+  New tags stripped from filenames by default: version/format markers
+  (`Studio Version`, `Album Version`, `Clean Version`, `Explicit Version`,
+  `Radio Edit`, `Single Edit`, `Instrumental (Version)`, `A Cappella` /
+  `Acapella`, `Unplugged`, `Piano Version`, `Full Song`, `Full Video`),
+  quality markers (`8K`, `UHD`, `Ultra HD`, `HDR`, `High Quality`), mixed
+  forms (`M/V`, `Video Clip`), and Spanish/Portuguese (`En Vivo`,
+  `Ao Vivo`, `Letra`, `Videoclip`). Only unambiguous multi-word phrases and
+  safe single words were added — bare common words (e.g. "Clean" from
+  *Clean Bandit*, "Single", "Video") are deliberately excluded so real
+  artist/song names survive.
+
 ## [1.0.0] - 2026-11-14
 
 First stable release out of beta.
